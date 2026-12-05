@@ -156,16 +156,49 @@ impl Presence {
         if body.len() != n.div_ceil(8) {
             return None;
         }
-        let mut present = BTreeSet::new();
-        for i in 0..n {
-            if body[i / 8] >> (i % 8) & 1 == 1 {
-                present.insert(((i / cols as usize) as u32, (i % cols as usize) as u32));
-            }
-        }
         if !n.is_multiple_of(8) && body[n / 8] >> (n % 8) != 0 {
             return None;
         }
-        Some(Presence::from_level0(grid, &present))
+        // The same map as [`Presence::from_level0`] of the set bits, built
+        // without listing them first: a module decodes its map on every
+        // call, and the list (some hundred thousand entries) cost more
+        // than compiling a section.
+        let levels = FINE_LEVELS.min(grid.top_level() + 1);
+        let shape: Vec<(u32, u32)> = (0..levels)
+            .map(|level| (grid.tile_rows(level), grid.tile_cols(level)))
+            .collect();
+        let mut bits: Vec<Vec<u64>> = shape
+            .iter()
+            .map(|&(r, c)| vec![0u64; (r as usize * c as usize).div_ceil(64)])
+            .collect();
+        if let Some(first) = bits.first_mut() {
+            for (i, &byte) in body.iter().enumerate() {
+                first[i / 8] |= u64::from(byte) << ((i % 8) * 8);
+            }
+        }
+        let (finest, coarser) = bits.split_first_mut()?;
+        for (w, &word) in finest.iter().enumerate() {
+            let mut left = word;
+            while left != 0 {
+                let i = w * 64 + left.trailing_zeros() as usize;
+                left &= left - 1;
+                let (row, col) = (i / cols as usize, i % cols as usize);
+                for (level, set) in coarser.iter_mut().enumerate() {
+                    let level = level + 1;
+                    let (r, c) = (row >> level, col >> level);
+                    let (level_rows, level_cols) = shape[level];
+                    if r < level_rows as usize && c < level_cols as usize {
+                        let at = r * level_cols as usize + c;
+                        set[at / 64] |= 1 << (at % 64);
+                    }
+                }
+            }
+        }
+        Some(Presence {
+            shape,
+            bits,
+            all: false,
+        })
     }
 
     /// The ids of the tiles to read the box from `lat_min` to `lat_max` and
@@ -217,6 +250,27 @@ impl Presence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoding_gives_the_map_of_the_set_bits() {
+        let g = Grid::GLO30;
+        let (rows, cols) = (g.tile_rows(0), g.tile_cols(0));
+        // A scattering of tiles, the corners and the last one included.
+        let mut present: BTreeSet<(u32, u32)> =
+            [(0, 0), (0, cols - 1), (rows - 1, 0), (rows - 1, cols - 1)].into();
+        let mut x = 12345u64;
+        for _ in 0..5000 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            present.insert((
+                ((x >> 33) % u64::from(rows)) as u32,
+                ((x >> 13) % u64::from(cols)) as u32,
+            ));
+        }
+        let p = Presence::from_level0(&g, &present);
+        assert_eq!(Presence::decode(&g, &p.encode()), Some(p));
+    }
 
     #[test]
     fn levels_follow_level0_and_round_trip() {
