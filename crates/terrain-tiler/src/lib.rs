@@ -11,7 +11,9 @@
 //! - [`synth`]: a synthetic grid file in the same layout, for tests and
 //!   timing.
 //! - [`cut`]: the deterministic, resumable, streaming cutter.
-//! - [`glo30`]: the GLO-30 land pyramid on GEBCO, cut band by band.
+//! - [`glo30`]: the GLO-30 land pyramid on GEBCO, cut band by band,
+//!   heights above the WGS84 ellipsoid with beds under the water.
+//! - [`water`]: the water compiler's tiles a band reads.
 //! - [`upload`]: the uploader.
 
 #![warn(missing_docs)]
@@ -21,3 +23,4 @@ pub mod glo30;
 pub mod source;
 pub mod synth;
 pub mod upload;
+pub mod water;

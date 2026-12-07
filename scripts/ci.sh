@@ -16,10 +16,14 @@ echo "== zstd pin"
 # Tile bytes depend on the zstd crates and the bundled C library, so they
 # must be locked exactly as the core library locks them (core
 # docs/determinism.md). Compared against the Cargo.lock of the core checkout
-# cargo fetched for the gx-core dependency.
+# cargo fetched for the gx-core dependency. The water compiler's tiles
+# bring in a gx-core of another revision too, so pick the checkout of the
+# revision this workspace pins.
+rev=$(sed -n 's/^gx-core = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml | cut -c1-7)
 core=$(cargo metadata --format-version 1 --locked |
     tr ',' '\n' |
     sed -n 's/^"manifest_path":"\(.*\)\/crates\/gx-core\/Cargo.toml"$/\1/p' |
+    grep "/$rev\$" |
     head -n 1)
 zstd_lock() {
     grep -A1 '^name = "zstd' "$1" | grep -v '^--$'

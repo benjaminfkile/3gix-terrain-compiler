@@ -7,7 +7,13 @@
 # builds the coarse levels, the presence map, and the manifest
 # (glo30-finish).
 #
-#   sh scripts/glo30.sh <work dir> <GEBCO grid file> <out dir>
+#   sh scripts/glo30.sh <work dir> <GEBCO grid file> <water dir> <out dir> [--keep-raw]
+#
+# <water dir> is the water tiler's output (3gix-water-compiler): its geoid and
+# sea surface cuts and the land-water band of each band, cut first; it is
+# passed to glo30-band as --water. With --keep-raw a band's raw tiles stay in
+# <work dir>/band-N, the layout the water compiler's scripts/land-water.sh
+# uses, so one download serves both.
 #
 # <work dir> holds tileList.txt and one band of raw tiles at a time. Rerun to
 # resume: done bands are skipped, a band in progress downloads only what is
@@ -15,8 +21,10 @@
 # (cargo build --release -p terrain-tiler).
 set -eu
 
-[ $# -eq 3 ] || { echo "usage: sh scripts/glo30.sh <work dir> <GEBCO grid file> <out dir>" >&2; exit 2; }
-work=$1 gebco=$2 out=$3
+usage="usage: sh scripts/glo30.sh <work dir> <GEBCO grid file> <water dir> <out dir> [--keep-raw]"
+keep=0
+if [ $# -eq 5 ] && [ "$5" = "--keep-raw" ]; then keep=1; elif [ $# -ne 4 ]; then echo "$usage" >&2; exit 2; fi
+work=$1 gebco=$2 water=$3 out=$4
 cd "$(dirname "$0")/.."
 tiler=$(pwd)/target/release/terrain-tiler
 [ -x "$tiler" ] || { echo "build first: cargo build --release -p terrain-tiler" >&2; exit 1; }
@@ -56,8 +64,8 @@ while [ $band -lt 45 ]; do
         [ "$missing" -eq 0 ] || { echo "   $missing raw tiles failed to download; rerun to resume" >&2; exit 1; }
         echo "   downloaded $(du -sh "$dir" | cut -f1), $(date '+%H:%M:%S')"
     fi
-    "$tiler" glo30-band $band "$dir" "$gebco" "$out"
-    rm -rf "$dir"
+    "$tiler" glo30-band $band "$dir" "$gebco" "$out" --water "$water"
+    [ $keep -eq 1 ] || rm -rf "$dir"
     echo "   tiles so far $(du -sh "$out" | cut -f1), disk free $(df -h "$out" | awk 'NR==2 {print $4}')"
     band=$((band + 1))
 done

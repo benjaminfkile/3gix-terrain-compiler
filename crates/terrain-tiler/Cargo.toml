@@ -24,3 +24,7 @@ hdf5 = { package = "hdf5-metno", version = "=0.9.4", features = ["static", "zlib
 ndarray = "0.16"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 tiff = "0.11.3"
+# The water compiler's tiles: the geoid, the mean sea surface, and the fine
+# water tiles a GLO-30 band digs its beds under. Pinned by revision, the
+# head of its `grunt` branch when the dependency was added.
+water-tiles = { git = "https://github.com/benjaminfkile/3gix-water-compiler", rev = "99b1b6a2118d3bcfd52c5298b0689b1696524199" }

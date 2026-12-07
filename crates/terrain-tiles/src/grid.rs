@@ -394,6 +394,13 @@ pub const fn mean4(a: i16, b: i16, c: i16, d: i16) -> i16 {
     m as i16
 }
 
+/// The mean of four version 2 stored values (half meter steps) in integer
+/// arithmetic, rounded half away from zero, as [`mean4`].
+pub const fn mean4_v2(a: u16, b: u16, c: u16, d: u16) -> u16 {
+    let s = a as u32 + b as u32 + c as u32 + d as u32;
+    ((s + 2) / 4) as u16
+}
+
 /// `lon` wrapped into `[-pi, pi)`, give or take rounding at the ends.
 fn wrap_lon(lon: f64) -> f64 {
     if (-PI..PI).contains(&lon) {

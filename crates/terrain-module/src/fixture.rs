@@ -30,6 +30,7 @@ use core::f64::consts::PI;
 
 use gx_core::frame_record::FrameRecord;
 use gx_core::units::{Kilograms, Meters, Vec3};
+use terrain_tiles::tile::v2_value;
 use terrain_tiles::{Tile, TileKey};
 
 use crate::frame::Frame;
@@ -148,23 +149,39 @@ pub fn elevation(lat: f64, lon: f64) -> f64 {
     e
 }
 
-/// The fixture tile with id `id`: [`elevation`] at every sample's center,
-/// rounded to the nearest meter. Panics on an id that is not a tile of
-/// [`GRID`].
+/// The fixture tile with id `id`, version 2: [`elevation`] at every
+/// sample's center, rounded to half meters. Panics on an id that is not a
+/// tile of [`GRID`].
 pub fn tile(id: u64) -> Tile {
+    let (key, heights) = heights(id);
+    Tile::new_v2(key, heights.iter().map(|&v| v2_value(v)).collect()).expect("a full tile")
+}
+
+/// The fixture tile with id `id` in version 1: [`elevation`] rounded to
+/// the nearest meter, for the module's tests of version 1 pyramids.
+pub fn tile_v1(id: u64) -> Tile {
+    let (key, heights) = heights(id);
+    let samples = heights
+        .iter()
+        .map(|&v| v.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16)
+        .collect();
+    Tile::new(key, samples).expect("a full tile")
+}
+
+/// The key of tile `id` and [`elevation`] at each of its samples' centers.
+fn heights(id: u64) -> (TileKey, Vec<f64>) {
     let key = TileKey::from_id(id).expect("a tile id");
     assert!(key.level <= GRID.top_level() && key.row < GRID.tile_rows(key.level));
     assert!(key.col < GRID.tile_cols(key.level));
     let n = GRID.tile_size();
-    let mut samples = Vec::with_capacity(GRID.tile_samples());
+    let mut out = Vec::with_capacity(GRID.tile_samples());
     for i in 0..n {
         for j in 0..n {
             let (lat, lon) = GRID.center(key.level, key.row * n + i, key.col * n + j);
-            let v = elevation(lat.max(-PI / 2.0), lon).round();
-            samples.push(v.clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16);
+            out.push(elevation(lat.max(-PI / 2.0), lon));
         }
     }
-    Tile::new(key, samples).expect("a full tile")
+    (key, out)
 }
 
 /// The fixture tiles with these ids, as [`crate::compile::compile`] takes
@@ -192,7 +209,8 @@ mod tests {
             }
             .id(),
         );
-        assert_eq!(t.get(SUMMIT_SAMPLE.0 % 960, SUMMIT_SAMPLE.1 % 960), 8000);
+        assert_eq!(t.get(SUMMIT_SAMPLE.0 % 960, SUMMIT_SAMPLE.1 % 960), 8000.0);
+        assert_eq!(t.version(), 2);
         // Far tiles are flat and compress to almost nothing.
         let far = tile(
             TileKey {

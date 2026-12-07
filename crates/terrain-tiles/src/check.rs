@@ -30,8 +30,10 @@ pub fn pattern(level: u8, r: u32, c: u32) -> i16 {
     (a + b) as i16
 }
 
-/// Every tile of both levels of [`GRID`], filled with [`pattern`].
-pub fn tiles() -> BTreeMap<u64, Tile> {
+/// Every tile of both levels of [`GRID`], filled with [`pattern`]:
+/// version 1 tiles of the pattern in meters, or with `v2` version 2 tiles
+/// of the pattern plus 32768 in half meter steps.
+pub fn tiles(v2: bool) -> BTreeMap<u64, Tile> {
     let mut out = BTreeMap::new();
     for level in GRID.levels() {
         for row in 0..GRID.tile_rows(level) {
@@ -42,7 +44,14 @@ pub fn tiles() -> BTreeMap<u64, Tile> {
                         s.push(pattern(level, row * TILE_SIZE + i, col * TILE_SIZE + j));
                     }
                 }
-                let t = Tile::new(TileKey { level, row, col }, s).expect("a full tile");
+                let key = TileKey { level, row, col };
+                let t = if v2 {
+                    let s = s.iter().map(|&v| (i32::from(v) + 32768) as u16).collect();
+                    Tile::new_v2(key, s)
+                } else {
+                    Tile::new(key, s)
+                }
+                .expect("a full tile");
                 out.insert(t.id(), t);
             }
         }
@@ -50,13 +59,21 @@ pub fn tiles() -> BTreeMap<u64, Tile> {
     out
 }
 
-/// The digest: SHA-256 over every tile's encoded bytes in id order, then
-/// over the bit patterns of [`bicubic`] and the values of [`nearest`] at
-/// 1024 fixed points per level. Panics if a tile does not decode to
-/// itself.
+/// The digest: SHA-256 over every version 1 tile's encoded bytes in id
+/// order, then over the bit patterns of [`bicubic`] and the values of
+/// [`nearest`] at 1024 fixed points per level, then the same for the
+/// version 2 tiles (the bit patterns of both). Panics if a tile does not
+/// decode to itself.
 pub fn digest() -> [u8; DIGEST_LEN] {
-    let tiles = tiles();
     let mut h = Sha256::new();
+    add(&mut h, false);
+    add(&mut h, true);
+    h.finish()
+}
+
+/// Adds the tiles of one version and their samples to `h`.
+fn add(h: &mut Sha256, v2: bool) {
+    let tiles = tiles(v2);
     let mut decoded = BTreeMap::new();
     for (&id, tile) in &tiles {
         let bytes = tile.encode();
@@ -76,11 +93,14 @@ pub fn digest() -> [u8; DIGEST_LEN] {
                 let v = bicubic(&GRID, &decoded, level, lat, lon).expect("every tile");
                 let n = nearest(&GRID, &decoded, level, lat, lon).expect("every tile");
                 h.update(&v.to_bits().to_le_bytes());
-                h.update(&n.to_le_bytes());
+                if v2 {
+                    h.update(&n.to_bits().to_le_bytes());
+                } else {
+                    h.update(&(n as i16).to_le_bytes());
+                }
             }
         }
     }
-    h.finish()
 }
 
 #[cfg(test)]

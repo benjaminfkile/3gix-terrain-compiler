@@ -18,6 +18,10 @@
 //! sampler visits them in turn, so the surface also keeps every stencil it
 //! has read, by its lattice cell: a stencil is read from the tiles once
 //! per cell, not each time the points move back into it.
+//!
+//! Tiles of version 1 (whole meters) and 2 (half meter steps above the
+//! ellipsoid) are both read, as meters; the tiles of one surface must all
+//! be one version ([`TileError::MixedVersions`]).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -42,6 +46,9 @@ pub struct Surface<'a> {
     /// Samples of missing tiles already computed, by level and lattice
     /// row and column.
     fallback: HashMap<(u8, u32, u32), f64>,
+    /// The version of the first tile read: a pyramid is one version
+    /// throughout, so a tile of another is an error.
+    version: Option<u16>,
 }
 
 impl<'a> Surface<'a> {
@@ -63,6 +70,7 @@ impl<'a> Surface<'a> {
             stencil: [[0.0; 4]; 4],
             stencils: HashMap::new(),
             fallback: HashMap::new(),
+            version: None,
         }
     }
 
@@ -113,7 +121,8 @@ impl<'a> Surface<'a> {
         if self.presence.contains(key) || level >= self.grid.top_level() {
             let id = key.id();
             let tile = self.tiles.get(&id).ok_or(TileError::Missing(id))?;
-            return Ok(f64::from(tile.samples()[index]));
+            terrain_tiles::interp::same_version(&mut self.version, tile)?;
+            return Ok(tile.meters(index));
         }
         if let Some(&v) = self.fallback.get(&(level, lr, lc)) {
             return Ok(v);
@@ -244,5 +253,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reads_version_1_and_refuses_a_mix() {
+        let d = core::f64::consts::PI / 180.0;
+        let ids = GRID.tiles_for_region(0, -0.3 * d, 0.3 * d, -0.3 * d, 0.3 * d);
+        let v1: BTreeMap<u64, Tile> = ids.iter().map(|&id| (id, fixture::tile_v1(id))).collect();
+        let v2: BTreeMap<u64, Tile> = ids.iter().map(|&id| (id, fixture::tile(id))).collect();
+        let all = Presence::all();
+        let mut a = Surface::new(GRID, 0, &v1, &all);
+        let mut b = Surface::new(GRID, 0, &v2, &all);
+        for i in 0..200 {
+            let lat = (f64::from(i) * 0.0029 - 0.25) * d;
+            let lon = (f64::from(i % 97) * 0.0051 - 0.24) * d;
+            let x = a.elevation(lat, lon).unwrap();
+            let y = terrain_tiles::bicubic(&GRID, &v1, 0, lat, lon).unwrap();
+            assert_eq!(x.to_bits(), y.to_bits(), "{i}");
+            // Whole meters and half meters of one world differ by at most
+            // the rounding, times the spline's overshoot.
+            assert!((x - b.elevation(lat, lon).unwrap()).abs() <= 1.0, "{i}");
+        }
+        let mut mixed = v2.clone();
+        for id in ids.iter().step_by(2) {
+            mixed.insert(*id, v1[id].clone());
+        }
+        let mut m = Surface::new(GRID, 0, &mixed, &all);
+        let errs = (0..200)
+            .filter_map(|i| {
+                let lat = (f64::from(i) * 0.0029 - 0.25) * d;
+                let lon = (f64::from(i % 97) * 0.0051 - 0.24) * d;
+                m.elevation(lat, lon).err()
+            })
+            .collect::<Vec<_>>();
+        assert!(errs
+            .iter()
+            .all(|e| matches!(e, TileError::MixedVersions(_, _))));
+        assert!(!errs.is_empty());
     }
 }
