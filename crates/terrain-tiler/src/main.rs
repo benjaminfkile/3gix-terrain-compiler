@@ -5,14 +5,21 @@
 //! terrain-tiler cut <grid file> <out dir> [--grid ROWSxCOLS] [--threads N]
 //! terrain-tiler upload <out dir>
 //! terrain-tiler synth <grid file> <rows>
-//! terrain-tiler glo30-band <band> <raw dir> <gebco grid file> <out dir> [--threads N]
+//! terrain-tiler glo30-band <band> <raw dir> <gebco grid file> <out dir> --water <dir> [--box LAT_MIN,LAT_MAX,LON_MIN,LON_MAX] [--threads N]
 //! terrain-tiler glo30-done <band> <out dir>
 //! terrain-tiler glo30-finish <out dir>
+//! terrain-tiler box-finish <out dir> --box LAT_MIN,LAT_MAX,LON_MIN,LON_MAX
+//! terrain-tiler merge-manifest <base manifest> <out dir> <new manifest>
 //! ```
 //!
 //! `glo30-band` cuts one band of the GLO-30 pyramid (`glo30`), `glo30-done`
 //! exits 0 when a band is done and 1 when not, and `glo30-finish` builds
 //! the coarse levels, the presence map, the manifest, and the summary.
+//! `glo30-band` reads the water tiler's directory (`--water`, required).
+//! With `--box` it cuts only the level 0 tiles touching the box and does
+//! not mark the band done; `box-finish` then builds levels 1 to 3 over
+//! the box and writes `box.entries`, and `merge-manifest` writes a manifest
+//! that is the base one with those entries replaced or added.
 //!
 //! `cut` checks the file against the dataset's grid (43200 by 86400) unless
 //! `--grid` names another shape. `upload` reads `GX_HUB_URL` and
@@ -35,9 +42,11 @@ const USAGE: &str = "usage:
   terrain-tiler cut <grid file> <out dir> [--grid ROWSxCOLS] [--threads N]
   terrain-tiler upload <out dir>
   terrain-tiler synth <grid file> <rows>
-  terrain-tiler glo30-band <band> <raw dir> <gebco grid file> <out dir> [--threads N]
+  terrain-tiler glo30-band <band> <raw dir> <gebco grid file> <out dir> --water <dir> [--box LAT_MIN,LAT_MAX,LON_MIN,LON_MAX] [--threads N]
   terrain-tiler glo30-done <band> <out dir>
-  terrain-tiler glo30-finish <out dir>";
+  terrain-tiler glo30-finish <out dir>
+  terrain-tiler box-finish <out dir> --box LAT_MIN,LAT_MAX,LON_MIN,LON_MAX
+  terrain-tiler merge-manifest <base manifest> <out dir> <new manifest>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -95,6 +104,29 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("manifest {}", to_hex(&f.manifest_hash));
             Ok(())
         }
+        Some("box-finish") => {
+            let (out, bbox) = match &args[1..] {
+                [out, flag, b] if flag == "--box" => (out, b),
+                _ => return Err(USAGE.into()),
+            };
+            let bbox = glo30::LatLonBox::parse(bbox)?;
+            let w = glo30::box_finish(&PathBuf::from(out), bbox).map_err(|e| e.to_string())?;
+            println!("box-finish: {} tiles in box.entries", w.entries.len());
+            Ok(())
+        }
+        Some("merge-manifest") => {
+            let [base, out, new] = &args[1..] else {
+                return Err(USAGE.into());
+            };
+            let hash = glo30::merge_manifest(
+                &PathBuf::from(base),
+                &PathBuf::from(out),
+                &PathBuf::from(new),
+            )
+            .map_err(|e| e.to_string())?;
+            println!("manifest {}", to_hex(&hash));
+            Ok(())
+        }
         Some("synth") => {
             let [path, rows] = &args[1..] else {
                 return Err(USAGE.into());
@@ -113,26 +145,41 @@ fn run(args: &[String]) -> Result<(), String> {
 fn run_glo30_band(args: &[String]) -> Result<(), String> {
     let mut positional = Vec::new();
     let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut water = None;
+    let mut bbox = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        if a == "--threads" {
-            let v = it.next().ok_or(USAGE)?;
-            threads = v.parse().map_err(|_| format!("--threads: {v}"))?;
-        } else {
-            positional.push(a);
+        match a.as_str() {
+            "--threads" => {
+                let v = it.next().ok_or(USAGE)?;
+                threads = v.parse().map_err(|_| format!("--threads: {v}"))?;
+            }
+            "--water" => water = Some(PathBuf::from(it.next().ok_or(USAGE)?)),
+            "--box" => bbox = Some(glo30::LatLonBox::parse(it.next().ok_or(USAGE)?)?),
+            _ => positional.push(a),
         }
     }
     let [band, raw, gebco, out] = positional[..] else {
         return Err(USAGE.into());
     };
+    let Some(water) = water else {
+        return Err(
+            "glo30-band needs --water DIR, the water tiler's geoid, sea surface, and land-water band"
+                .into(),
+        );
+    };
     let band: u32 = band.parse().map_err(|_| format!("band: {band}"))?;
     let start = Instant::now();
+    let mut gebco =
+        GridFile::open(&PathBuf::from(gebco), Grid::GEBCO).map_err(|e| e.to_string())?;
     let w = glo30::cut_band(
         band,
         &PathBuf::from(raw),
-        &PathBuf::from(gebco),
+        &mut gebco,
+        &water,
         &PathBuf::from(out),
         threads,
+        bbox,
     )
     .map_err(|e| e.to_string())?;
     let bytes: u64 = w.entries.iter().map(|e| e.length).sum();

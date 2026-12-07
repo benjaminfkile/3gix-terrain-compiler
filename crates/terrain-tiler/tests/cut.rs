@@ -139,7 +139,7 @@ fn cuts_every_tile_by_the_definition() {
                 let c = key.col * TILE_SIZE + j;
                 assert_eq!(
                     tile.get(i, j),
-                    lattice[(r * w + c) as usize],
+                    f64::from(lattice[(r * w + c) as usize]),
                     "{key} sample {i} {j}"
                 );
             }

@@ -21,15 +21,23 @@
 //! | Offset | Size | Field |
 //! |---|---|---|
 //! | 0 | 4 | magic `3GTE` |
-//! | 4 | 2 | version, `u16` LE, 1 |
+//! | 4 | 2 | version, `u16` LE, 1 or 2 |
 //! | 6 | 1 | level, `u8` |
 //! | 7 | 1 | reserved, 0 |
 //! | 8 | 4 | row, `u32` LE |
 //! | 12 | 4 | col, `u32` LE |
-//! | 16 | 2 N^2 | N x N elevations, `i16` LE, meters, north row first, west column first |
+//! | 16 | 2 N^2 | N x N stored values, LE, north row first, west column first |
 //!
-//! Elevations are meters above the dataset's vertical datum, negative below
-//! it. The compressed bytes depend on the zstd crate and its bundled C
+//! The version says what a stored value is:
+//!
+//! - version 1: `i16`, whole meters;
+//! - version 2: `u16`, half meters from -12000 m: the height is
+//!   `value * 0.5 - 12000` meters (-12000 m to 20767.5 m).
+//!
+//! The tiler writes version 2 only, heights above the WGS84 ellipsoid;
+//! version 1 tiles still decode. Readers work in the stored values (the
+//! coarser levels' mean of four is integer arithmetic on them) and give
+//! meters as `f64` ([`meters`]), which is exact for both versions. The compressed bytes depend on the zstd crate and its bundled C
 //! library, which this workspace pins exactly as the core library does
 //! (`zstd = "=0.14.0"`, core `docs/determinism.md`), and on the level.
 //! Changing any of them changes every tile hash and so the manifest.
@@ -42,8 +50,34 @@ use crate::grid::{GLO30_TILE_SIZE, TILE_SIZE};
 /// The four magic bytes that open a tile: `3GTE` in ASCII.
 pub const MAGIC: [u8; 4] = *b"3GTE";
 
-/// The tile version this crate reads and writes.
-pub const VERSION: u16 = 1;
+/// The tile version the tiler writes: half meter steps.
+pub const VERSION: u16 = 2;
+
+/// The first tile version: whole meters as `i16`. Still decodes.
+pub const VERSION_1: u16 = 1;
+
+/// Meters of one stored step of a version 2 tile.
+pub const V2_STEP: f64 = 0.5;
+
+/// Meters of stored value 0 of a version 2 tile.
+pub const V2_ZERO: f64 = -12000.0;
+
+/// The height in meters of stored value `value` of a tile of `version`
+/// (`value * 0.5 - 12000` for version 2, `value` for version 1). Exact.
+pub fn meters(version: u16, value: i32) -> f64 {
+    if version == VERSION_1 {
+        f64::from(value)
+    } else {
+        f64::from(value) * V2_STEP + V2_ZERO
+    }
+}
+
+/// The version 2 value of a height of `m` meters: rounded to half meters,
+/// half away from zero, and saturated to the `u16` range.
+pub fn v2_value(m: f64) -> u16 {
+    let steps = (m / V2_STEP).round() - V2_ZERO / V2_STEP;
+    steps.clamp(0.0, f64::from(u16::MAX)) as u16
+}
 
 /// Length of the tile header in bytes.
 pub const HEADER_LEN: usize = 16;
@@ -121,8 +155,11 @@ pub enum TileError {
     Compression(String),
     /// The magic is not `3GTE`.
     BadMagic([u8; 4]),
-    /// The version is not [`VERSION`].
+    /// The version is neither [`VERSION_1`] nor [`VERSION`].
     BadVersion(u16),
+    /// One stencil read tiles of two versions: a pyramid is one version
+    /// throughout.
+    MixedVersions(u16, u16),
     /// The reserved byte is not 0.
     ReservedNonzero(u8),
     /// The header names a tile other than the one expected.
@@ -149,7 +186,12 @@ impl fmt::Display for TileError {
                 "tile: magic {:02x} {:02x} {:02x} {:02x} is not 33 47 54 45",
                 m[0], m[1], m[2], m[3]
             ),
-            TileError::BadVersion(v) => write!(f, "tile: version {v} is not {VERSION}"),
+            TileError::BadVersion(v) => {
+                write!(f, "tile: version {v} is not {VERSION_1} or {VERSION}")
+            }
+            TileError::MixedVersions(a, b) => {
+                write!(f, "tile: tiles of versions {a} and {b} meet in one stencil")
+            }
             TileError::ReservedNonzero(v) => write!(f, "tile: reserved byte {v} is not 0"),
             TileError::KeyMismatch { expected, found } => {
                 write!(f, "tile: header names {found}, expected {expected}")
@@ -165,30 +207,54 @@ impl fmt::Display for TileError {
 
 impl std::error::Error for TileError {}
 
-/// One decoded tile: its key and its 240 x 240 elevations in meters.
+/// The stored values of a tile, by version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Values {
+    /// Version 1: whole meters.
+    V1(Box<[i16]>),
+    /// Version 2: half meters from -12000 m.
+    V2(Box<[u16]>),
+}
+
+/// One decoded tile: its key, its version, and its stored values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tile {
     key: TileKey,
     size: u32,
-    samples: Box<[i16]>,
+    values: Values,
 }
 
 impl Tile {
-    /// A tile from its key and `size * size` elevations (`size` one of
-    /// [`SIZES`]), north row
-    /// first, west column first.
+    /// A version 1 tile from its key and `size * size` elevations in whole
+    /// meters (`size` one of [`SIZES`]), north row first, west column
+    /// first.
     pub fn new(key: TileKey, samples: Vec<i16>) -> Result<Tile, TileError> {
-        if key.row > MAX_INDEX || key.col > MAX_INDEX {
-            return Err(TileError::IndexTooLarge(key));
-        }
-        let Some(size) = size_of_samples(samples.len()) else {
-            return Err(TileError::SampleCount(samples.len()));
-        };
+        let size = Tile::check(key, samples.len())?;
         Ok(Tile {
             key,
             size,
-            samples: samples.into_boxed_slice(),
+            values: Values::V1(samples.into_boxed_slice()),
         })
+    }
+
+    /// A version 2 tile from its key and `size * size` stored values (half
+    /// meters from -12000 m, [`v2_value`]), north row first, west column
+    /// first.
+    pub fn new_v2(key: TileKey, values: Vec<u16>) -> Result<Tile, TileError> {
+        let size = Tile::check(key, values.len())?;
+        Ok(Tile {
+            key,
+            size,
+            values: Values::V2(values.into_boxed_slice()),
+        })
+    }
+
+    /// The size of a tile of `n` samples, checking the key fits an id.
+    fn check(key: TileKey, n: usize) -> Result<u32, TileError> {
+        if key.row > MAX_INDEX || key.col > MAX_INDEX {
+            return Err(TileError::IndexTooLarge(key));
+        }
+        size_of_samples(n).ok_or(TileError::SampleCount(n))
     }
 
     /// The tile's key.
@@ -201,16 +267,39 @@ impl Tile {
         self.key.id()
     }
 
-    /// Every elevation, meters, north row first, west column first.
-    pub fn samples(&self) -> &[i16] {
-        &self.samples
+    /// The tile's version, [`VERSION_1`] or [`VERSION`].
+    pub fn version(&self) -> u16 {
+        match self.values {
+            Values::V1(_) => VERSION_1,
+            Values::V2(_) => VERSION,
+        }
+    }
+
+    /// The stored value at `index` (row times [`Tile::size`] plus column).
+    pub fn value(&self, index: usize) -> i32 {
+        match &self.values {
+            Values::V1(v) => i32::from(v[index]),
+            Values::V2(v) => i32::from(v[index]),
+        }
+    }
+
+    /// Every stored value, north row first, west column first.
+    pub fn values(&self) -> Vec<i32> {
+        (0..(self.size * self.size) as usize)
+            .map(|i| self.value(i))
+            .collect()
+    }
+
+    /// The elevation at `index` in meters ([`meters`] of the stored value).
+    pub fn meters(&self, index: usize) -> f64 {
+        meters(self.version(), self.value(index))
     }
 
     /// The elevation at `row`, `col` inside the tile, meters. Both must be
     /// below [`Tile::size`].
-    pub fn get(&self, row: u32, col: u32) -> i16 {
+    pub fn get(&self, row: u32, col: u32) -> f64 {
         assert!(row < self.size && col < self.size, "inside the tile");
-        self.samples[(row * self.size + col) as usize]
+        self.meters((row * self.size + col) as usize)
     }
 
     /// Samples along each edge.
@@ -222,13 +311,18 @@ impl Tile {
     pub fn raw_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(raw_len(self.size));
         out.extend_from_slice(&MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&self.version().to_le_bytes());
         out.push(self.key.level);
         out.push(0);
         out.extend_from_slice(&self.key.row.to_le_bytes());
         out.extend_from_slice(&self.key.col.to_le_bytes());
-        for &s in self.samples.iter() {
-            out.extend_from_slice(&s.to_le_bytes());
+        match &self.values {
+            Values::V1(v) => v
+                .iter()
+                .for_each(|s| out.extend_from_slice(&s.to_le_bytes())),
+            Values::V2(v) => v
+                .iter()
+                .for_each(|s| out.extend_from_slice(&s.to_le_bytes())),
         }
         out
     }
@@ -241,7 +335,7 @@ impl Tile {
     }
 
     /// Decodes tile bytes: exactly one zstd frame of a tile's length, the
-    /// magic, the version, and the reserved byte.
+    /// magic, the version (1 or 2), and the reserved byte.
     pub fn decode(bytes: &[u8]) -> Result<Tile, TileError> {
         let raw = decompress(bytes)?;
         let magic: [u8; 4] = raw[0..4].try_into().expect("4 bytes");
@@ -249,7 +343,7 @@ impl Tile {
             return Err(TileError::BadMagic(magic));
         }
         let version = u16::from_le_bytes([raw[4], raw[5]]);
-        if version != VERSION {
+        if version != VERSION && version != VERSION_1 {
             return Err(TileError::BadVersion(version));
         }
         if raw[7] != 0 {
@@ -260,13 +354,12 @@ impl Tile {
             row: u32::from_le_bytes(raw[8..12].try_into().expect("4 bytes")),
             col: u32::from_le_bytes(raw[12..16].try_into().expect("4 bytes")),
         };
-        let samples = raw[HEADER_LEN..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| i16::from_le_bytes(b))
-            .collect();
-        Tile::new(key, samples)
+        let pairs = raw[HEADER_LEN..].as_chunks::<2>().0;
+        if version == VERSION_1 {
+            Tile::new(key, pairs.iter().map(|&b| i16::from_le_bytes(b)).collect())
+        } else {
+            Tile::new_v2(key, pairs.iter().map(|&b| u16::from_le_bytes(b)).collect())
+        }
     }
 
     /// Decodes tile bytes and checks the header names the tile with `id`.
@@ -419,5 +512,62 @@ mod tests {
             Tile::new(t.key(), vec![0; 3]),
             Err(TileError::SampleCount(3))
         );
+    }
+
+    #[test]
+    fn version_2_round_trip() {
+        let key = TileKey {
+            level: 1,
+            row: 3,
+            col: 9,
+        };
+        let values: Vec<u16> = (0..crate::grid::TILE_SAMPLES as u32)
+            .map(|i| ((i * 7919) % 65536) as u16)
+            .collect();
+        let t = Tile::new_v2(key, values.clone()).unwrap();
+        assert_eq!(t.version(), VERSION);
+        let bytes = t.encode();
+        let back = Tile::decode_id(t.id(), &bytes).unwrap();
+        assert_eq!(back, t);
+        assert_eq!(
+            back.values(),
+            values.iter().map(|&v| i32::from(v)).collect::<Vec<_>>()
+        );
+        let raw = t.raw_bytes();
+        assert_eq!(&raw[0..8], b"3GTE\x02\x00\x01\x00");
+        assert_eq!(&raw[16..18], &values[0].to_le_bytes());
+        // Version 2 stores half meters from -12000 m.
+        assert_eq!(meters(VERSION, 0), -12000.0);
+        assert_eq!(meters(VERSION, 65535), 20767.5);
+        assert_eq!(meters(VERSION, 24001), 0.5);
+        assert_eq!(back.get(0, 1), f64::from(values[1]) * 0.5 - 12000.0);
+        // Half away from zero, saturating.
+        assert_eq!(v2_value(0.25), 24001);
+        assert_eq!(v2_value(-0.25), 23999);
+        assert_eq!(v2_value(0.24), 24000);
+        assert_eq!(v2_value(-12000.0), 0);
+        assert_eq!(v2_value(-13000.0), 0);
+        assert_eq!(v2_value(1.0e6), u16::MAX);
+        for v in [0u16, 1, 23999, 24000, 24001, 65535] {
+            assert_eq!(v2_value(meters(VERSION, i32::from(v))), v);
+        }
+    }
+
+    #[test]
+    fn version_1_still_decodes() {
+        let t = ramp(TileKey {
+            level: 0,
+            row: 2,
+            col: 4,
+        });
+        assert_eq!(t.version(), VERSION_1);
+        let back = Tile::decode(&t.encode()).unwrap();
+        assert_eq!(back.version(), VERSION_1);
+        assert_eq!(back.get(0, 0), -11000.0);
+        assert_eq!(back.meters(1), f64::from(37 - 11000));
+        let mut raw = t.raw_bytes();
+        raw[4] = 3;
+        let z = zstd::bulk::compress(&raw, ZSTD_LEVEL).unwrap();
+        assert_eq!(Tile::decode(&z), Err(TileError::BadVersion(3)));
     }
 }

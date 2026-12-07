@@ -31,7 +31,7 @@
     "05-shelf-d9": {
       "key": "4-9-320-255-256",
       "origin_utc_ms": 0,
-      "sha256": "1dd99f28968b210899bf0f6856a0b27e9a61defa9701e95487a331126f489457",
+      "sha256": "a41430969b3023ab893efe24aca0a72e12628479147f1991d3d4cc1b3597aaa7",
       "sources": ["6/5/11"],
       "why": "island and seafloor across the prime meridian, depth 9, level 6"
     },
@@ -45,28 +45,28 @@
     "07-coast-d11": {
       "key": "4-11-1280-1027-1025",
       "origin_utc_ms": 0,
-      "sha256": "4ef1bb5da9cc8efbb79fc8c93a63efb75843eb27a5518ecaa272c72de3a23f59",
+      "sha256": "3d4eb94492458d83b8dee9ac5f4e244730f7d1bf71bc2431eb651720a92ebbd8",
       "sources": ["4/22/45"],
       "why": "a coastline cell: land and seafloor albedo, depth 11, level 4"
     },
     "08-tile-edge-d14": {
       "key": "4-14-10242-8191-8209",
       "origin_utc_ms": 0,
-      "sha256": "f176ff60b478936a807dfa715061efa64139ccb48588e16c61495431053ac14c",
+      "sha256": "b221c0f5da6ff31daed18487529e6756215ba81e3b85b1f138b744f798a6a5d7",
       "sources": ["4/22/44", "4/22/45"],
       "why": "a cell against the edge between two level 1 tile columns, depth 14"
     },
     "09-peak-d16": {
       "key": "4-16-40979-32775-32774",
       "origin_utc_ms": 0,
-      "sha256": "2fcfc33ccb2fd829ab726053a4b866ae40ce2b3d66c9ef037d7e8cd5bc1d34af",
+      "sha256": "14df58b4e90977413e87f0c03f0eb6e321215efac3d47e2fff4bb945f5468516",
       "sources": ["4/22/45"],
       "why": "the cell holding the fixture summit at 8000 m, depth 16"
     },
     "10-trench-d16": {
       "key": "4-16-40947-33125-32768",
       "origin_utc_ms": 0,
-      "sha256": "168982d1dfc8e34f521d1e571bc18ce645374e9a4ee88d3b7dfe4bd9238d4505",
+      "sha256": "77dde98e77e09f2474761bae980c5c9931a1c26212b7feb00ca0653781e33157",
       "sources": ["4/22/45"],
       "why": "the floor of the fixture trench at -10900 m, depth 16"
     },

@@ -14,31 +14,40 @@
 //!
 //! # Values
 //!
-//! A level 0 sample (15/16 arcsecond, cell centered as in
-//! [`terrain_tiles::grid`]) is
+//! Heights above the WGS84 ellipsoid, in version 2 tiles (half meters,
+//! [`terrain_tiles::tile`]). With `N` the geoid height at the sample (the
+//! water compiler's coarse kind 1, bilinear) and `W` the water compiler's
+//! stored fine sample at the same level 0 row and column ([`crate::water`];
+//! the fine grid is this grid), a level 0 sample (15/16 arcsecond, cell
+//! centered as in [`terrain_tiles::grid`]) is
 //!
-//! - where a GLO-30 tile covers it and its nearest GLO-30 pixel is not
-//!   ocean: the bilinear interpolation of the four GLO-30 pixels around it
-//!   (across tile edges where the neighbor tile is in the band; clamped to
-//!   the tile's edge pixels otherwise), rounded to whole meters;
-//! - elsewhere: the bilinear interpolation of the four GEBCO samples around
-//!   it.
+//! - dry land (`W` class 0, and classes 4 to 6, streams and ice, for now):
+//!   the bilinear interpolation of the four GLO-30 pixels around it (across
+//!   tile edges where the neighbor tile is in the band; clamped to the
+//!   tile's edge pixels otherwise) plus `N`;
+//! - lake or river (`W` class 2 or 3): `W`'s surface minus the depth, the
+//!   stored depth or [`UNKNOWN_DEPTH`] where it is 0 (unknown);
+//! - ocean (`W` class 1), and where GLO-30 gives no height: the bilinear
+//!   interpolation of the four GEBCO samples around it plus `N`, never
+//!   higher than [`SEA_FLOOR_MARGIN`] below the mean sea surface (coarse
+//!   kind 2, bilinear);
 //!
-//! A level 0 tile exists when one of its samples came from GLO-30
+//! rounded to half meters, half away from zero.
+//!
+//! A level 0 tile exists when one of its samples is not ocean
 //! ([`terrain_tiles::presence`]). Levels 1 to 3 are built from the one
-//! below by the mean of four, over every sample (computed whether its tile
-//! is kept or not), and a tile is kept when one of its children is. A level
-//! 4 sample is the mean of its four level 3 samples when their level 3
-//! tile exists, and otherwise the GEBCO sample at the same place (level 4
-//! has GEBCO's spacing exactly). Levels 5 and up are built from level 4 by
-//! the mean of four ([`terrain_tiles::grid`]).
-//!
-//! Heights are meters above the datasets' vertical datums (GLO-30: EGM2008;
-//! GEBCO: mean sea level), as the GEBCO pyramid's were.
+//! below by the mean of four of the stored values, over every sample
+//! (computed whether its tile is kept or not), and a tile is kept when one
+//! of its children is. A level 4 sample is the mean of its four level 3
+//! samples when their level 3 tile exists, and otherwise the GEBCO sample
+//! at the same place (level 4 has GEBCO's spacing exactly) plus `N`, capped
+//! as at sea. Levels 5 and up are built from level 4 by the mean of four
+//! ([`terrain_tiles::grid`]).
 //!
 //! # Resuming and determinism
 //!
-//! Every tile is a pure function of the raw data. A band writes its tiles,
+//! Every tile is a pure function of the raw data and the water tiles. A
+//! band writes its tiles,
 //! then `bands/{band}.entries` (its manifest entries, the level 0 tiles
 //! it kept, and its elevation range), and that file marks it done. Running
 //! a done band again rewrites nothing.
@@ -51,13 +60,16 @@ use std::path::{Path, PathBuf};
 
 use gx_core::manifest::{self, Entry, Manifest};
 use gx_core::sha256::{sha256, to_hex, DIGEST_LEN};
-use terrain_tiles::grid::{mean4, FINE_LEVELS};
+use terrain_tiles::grid::{mean4_v2, FINE_LEVELS};
+use terrain_tiles::tile::{meters, v2_value, VERSION};
 use terrain_tiles::{Grid, Presence, Tile, TileKey};
 use tiff::decoder::{Decoder, DecodingResult};
 use tiff::tags::Tag;
+use water_tiles::fine::{class, Stored, DEPTH_STEP, SURFACE_STEP};
 
 use crate::cut::{tile_path, write_atomic, MANIFEST_FILE, SUMMARY_FILE};
-use crate::source::{GridFile, RowSource};
+use crate::source::RowSource;
+use crate::water::{Level0, Water};
 
 /// The grid this module cuts.
 pub const GRID: Grid = Grid::GLO30;
@@ -265,15 +277,13 @@ impl Sources {
         }
     }
 
-    /// The bilinear GLO-30 height at `lat`, `lon` (degrees), or `None` when
-    /// no tile covers it, its nearest pixel is ocean, or a pixel has no
-    /// data.
-    fn height(&self, lat: f64, lon: f64) -> Option<f64> {
+    /// The water body mask of the nearest GLO-30 pixel to `lat`, `lon`
+    /// (degrees), or `None` when no tile covers it.
+    fn mask(&self, lat: f64, lon: f64) -> Option<u8> {
         let (la, lo) = (lat.floor() as i32, lon.floor() as i32);
         let t = self.get(la, lo)?;
         let y = (t.north - lat) * t.height as f64;
         let x = (lon - t.west) * t.width as f64;
-        // The nearest pixel decides land or water.
         let (nr, nc) = (y.round() as usize, x.round() as usize);
         let (nla, nrow) = self.row(la, lo, t, nr);
         let near = self.get(nla, lo).expect("a loaded tile");
@@ -282,10 +292,20 @@ impl Sources {
         } else {
             ((lon - near.west) * near.width as f64).round() as usize
         };
-        let (_, water) = self.pixel(nla, lo, nrow, nx);
-        if water == 1 {
+        Some(self.pixel(nla, lo, nrow, nx).1)
+    }
+
+    /// The bilinear GLO-30 height at `lat`, `lon` (degrees), or `None` when
+    /// no tile covers it, its nearest pixel is ocean, or a pixel has no
+    /// data.
+    fn height(&self, lat: f64, lon: f64) -> Option<f64> {
+        // The nearest pixel decides land or water.
+        if self.mask(lat, lon)? == 1 {
             return None;
         }
+        let (la, lo) = (lat.floor() as i32, lon.floor() as i32);
+        let t = self.get(la, lo)?;
+        let y = (t.north - lat) * t.height as f64;
         let (y0, fy) = (y.floor(), y - y.floor());
         let mut rows = [0.0f64; 2];
         for (k, value) in rows.iter_mut().enumerate() {
@@ -313,7 +333,7 @@ struct Gebco {
 }
 
 impl Gebco {
-    fn read(file: &mut GridFile, band: u32) -> Result<Gebco, Glo30Error> {
+    fn read(file: &mut dyn RowSource, band: u32) -> Result<Gebco, Glo30Error> {
         let g = Grid::GEBCO;
         let first = (band * 960).saturating_sub(1);
         let last = ((band + 1) * 960).min(g.rows() - 1);
@@ -348,13 +368,69 @@ impl Gebco {
     }
 }
 
-/// Rounds to whole meters, half away from zero, into `i16`.
-fn meters(v: f64) -> i16 {
-    v.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+/// Depth of a lake or river whose depth the water tiles do not know yet,
+/// meters.
+pub const UNKNOWN_DEPTH: f64 = 3.0;
+
+/// How far below the mean sea surface the sea floor is at least, meters.
+pub const SEA_FLOOR_MARGIN: f64 = 1.0;
+
+/// The ocean bed at `lat`, `lon` (degrees): GEBCO bilinear plus the geoid,
+/// never higher than [`SEA_FLOOR_MARGIN`] below the mean sea surface.
+fn ocean_bed(gebco: &Gebco, water: &Water, lat: f64, lon: f64) -> f64 {
+    let bed = gebco.height(lat, lon) + water.geoid(lat, lon);
+    bed.min(water.sea(lat, lon) - SEA_FLOOR_MARGIN)
 }
 
-/// One level 0 tile: its samples and whether any came from GLO-30.
-fn level0_tile(sources: &Sources, gebco: &Gebco, row: u32, col: u32) -> (Vec<i16>, bool) {
+/// The level 4 sample `(r, c)` where no fine tile exists: the GEBCO sample
+/// there (level 4 has GEBCO's spacing exactly) plus the geoid, never higher
+/// than [`SEA_FLOOR_MARGIN`] below the mean sea surface.
+fn level4_ocean(gebco: &Gebco, water: &Water, r: u32, c: u32) -> u16 {
+    let lat = 90.0 - (f64::from(r) + 0.5) / GEBCO_PER_DEGREE;
+    let lon = -180.0 + (f64::from(c) + 0.5) / GEBCO_PER_DEGREE;
+    let bed = gebco.at(i64::from(r), i64::from(c)) + water.geoid(lat, lon);
+    v2_value(bed.min(water.sea(lat, lon) - SEA_FLOOR_MARGIN))
+}
+
+/// The height above the ellipsoid of one level 0 sample at `lat`, `lon`
+/// (degrees) whose water sample is `w` (module documentation, values),
+/// and whether it is not ocean.
+fn level0_value(
+    sources: &Sources,
+    gebco: &Gebco,
+    water: &Water,
+    w: Stored,
+    lat: f64,
+    lon: f64,
+) -> (f64, bool) {
+    match w.class {
+        class::OCEAN => (ocean_bed(gebco, water, lat, lon), false),
+        class::LAKE | class::RIVER => {
+            let d = if w.depth == 0 {
+                UNKNOWN_DEPTH
+            } else {
+                f64::from(w.depth) * DEPTH_STEP
+            };
+            (f64::from(w.surface) * SURFACE_STEP - d, true)
+        }
+        // Dry land; streams and ice are dry land for now.
+        _ => match sources.height(lat, lon) {
+            Some(h) => (h + water.geoid(lat, lon), true),
+            None => (ocean_bed(gebco, water, lat, lon), false),
+        },
+    }
+}
+
+/// One level 0 tile, version 2 values: its samples and whether any is not
+/// ocean.
+fn level0_tile(
+    sources: &Sources,
+    gebco: &Gebco,
+    water: &Water,
+    fine: &Level0,
+    row: u32,
+    col: u32,
+) -> (Vec<u16>, bool) {
     let n = GRID.tile_size();
     let mut samples = Vec::with_capacity(GRID.tile_samples());
     let mut land = false;
@@ -362,14 +438,17 @@ fn level0_tile(sources: &Sources, gebco: &Gebco, row: u32, col: u32) -> (Vec<i16
         let lat = 90.0 - (f64::from(row * n + i) + 0.5) / PER_DEGREE;
         for j in 0..n {
             let lon = -180.0 + (f64::from(col * n + j) + 0.5) / PER_DEGREE;
-            let v = match sources.height(lat, lon) {
-                Some(h) => {
-                    land = true;
-                    h
-                }
-                None => gebco.height(lat, lon),
+            let w = match fine {
+                Level0::Uniform(s) => *s,
+                Level0::Tile(t) => t.get((i * n + j) as usize),
+                Level0::Unknown => match sources.mask(lat, lon) {
+                    None | Some(1) => Stored::OCEAN,
+                    Some(_) => Stored::default(),
+                },
             };
-            samples.push(meters(v));
+            let (v, l) = level0_value(sources, gebco, water, w, lat, lon);
+            land |= l;
+            samples.push(v2_value(v));
         }
     }
     (samples, land)
@@ -378,7 +457,7 @@ fn level0_tile(sources: &Sources, gebco: &Gebco, row: u32, col: u32) -> (Vec<i16
 /// Level `level` tile `(row, col)` from its four children of `level - 1`,
 /// each `Vec` of [`Grid::tile_samples`] (all inside one block, so the grid's
 /// wrap and clamp rules never apply below level 4).
-fn coarsen(children: [&[i16]; 4]) -> Vec<i16> {
+fn coarsen(children: [&[u16]; 4]) -> Vec<u16> {
     let n = GRID.tile_size() as usize;
     let half = n / 2;
     let mut out = Vec::with_capacity(n * n);
@@ -386,7 +465,7 @@ fn coarsen(children: [&[i16]; 4]) -> Vec<i16> {
         for j in 0..n {
             let child = children[(i / half) * 2 + j / half];
             let (ci, cj) = (2 * (i % half), 2 * (j % half));
-            out.push(mean4(
+            out.push(mean4_v2(
                 child[ci * n + cj],
                 child[ci * n + cj + 1],
                 child[(ci + 1) * n + cj],
@@ -401,24 +480,43 @@ fn coarsen(children: [&[i16]; 4]) -> Vec<i16> {
 /// the elevation range.
 #[derive(Clone, Debug, Default)]
 pub struct Written {
-    /// Manifest entries of every tile written.
+    /// Manifest entries of every tile kept.
     pub entries: Vec<Entry>,
     /// Level 0 tiles kept, `(row, col)`.
     pub level0: Vec<(u32, u32)>,
-    /// Lowest and highest elevation, meters.
-    pub range: Option<(i16, i16)>,
+    /// Level 0 tiles cut, kept or not, `(row, col)`: only a cut of a box
+    /// records them (every one is on disk, for [`box_finish`]).
+    pub cut: Vec<(u32, u32)>,
+    /// Lowest and highest elevation, version 2 values.
+    pub range: Option<(u16, u16)>,
 }
 
 impl Written {
-    fn add(&mut self, key: TileKey, samples: Vec<i16>, out: &Path) -> Result<(), Glo30Error> {
-        for &v in &samples {
+    fn add(&mut self, key: TileKey, samples: Vec<u16>, out: &Path) -> Result<(), Glo30Error> {
+        self.widen(&samples);
+        self.entries.push(write_tile(out, key, samples)?);
+        Ok(())
+    }
+
+    fn widen(&mut self, samples: &[u16]) {
+        for &v in samples {
             self.range = Some(match self.range {
                 None => (v, v),
                 Some((lo, hi)) => (lo.min(v), hi.max(v)),
             });
         }
-        self.entries.push(write_tile(out, key, samples)?);
-        Ok(())
+    }
+
+    fn merge(&mut self, w: Written) {
+        self.entries.extend(w.entries);
+        self.level0.extend(w.level0);
+        self.cut.extend(w.cut);
+        if let Some((lo, hi)) = w.range {
+            self.range = Some(match self.range {
+                None => (lo, hi),
+                Some((a, b)) => (a.min(lo), b.max(hi)),
+            });
+        }
     }
 
     fn encode(&self) -> String {
@@ -427,6 +525,9 @@ impl Written {
         s.push_str(&format!("range {lo} {hi}\n"));
         for &(r, c) in &self.level0 {
             s.push_str(&format!("land {r} {c}\n"));
+        }
+        for &(r, c) in &self.cut {
+            s.push_str(&format!("cut {r} {c}\n"));
         }
         for e in &self.entries {
             s.push_str(&format!(
@@ -449,13 +550,17 @@ impl Written {
                     .ok_or_else(|| err(format!("bad line {line:?}")))
             };
             match f[0] {
-                "range" => w.range = Some((num(1)? as i16, num(2)? as i16)),
+                "range" => w.range = Some((num(1)? as u16, num(2)? as u16)),
                 "land" => w.level0.push((num(1)? as u32, num(2)? as u32)),
+                "cut" => w.cut.push((num(1)? as u32, num(2)? as u32)),
                 "tile" => {
                     let hex = f.get(2).ok_or_else(|| err(format!("bad line {line:?}")))?;
                     let mut sha = [0u8; DIGEST_LEN];
                     for (k, b) in sha.iter_mut().enumerate() {
-                        *b = u8::from_str_radix(&hex[2 * k..2 * k + 2], 16).map_err(err)?;
+                        let pair = hex
+                            .get(2 * k..2 * k + 2)
+                            .ok_or_else(|| err(format!("bad line {line:?}")))?;
+                        *b = u8::from_str_radix(pair, 16).map_err(err)?;
                     }
                     w.entries.push(Entry {
                         id: f[1].parse().map_err(err)?,
@@ -470,9 +575,10 @@ impl Written {
     }
 }
 
-/// Encodes and writes one tile unless its file already holds these bytes.
-fn write_tile(out: &Path, key: TileKey, samples: Vec<i16>) -> Result<Entry, Glo30Error> {
-    let tile = Tile::new(key, samples).map_err(err)?;
+/// Encodes and writes one version 2 tile unless its file already holds
+/// these bytes.
+fn write_tile(out: &Path, key: TileKey, samples: Vec<u16>) -> Result<Entry, Glo30Error> {
+    let tile = Tile::new_v2(key, samples).map_err(err)?;
     let bytes = tile.encode();
     let hash = sha256(&bytes);
     let path = tile_path(out, key);
@@ -487,8 +593,25 @@ fn write_tile(out: &Path, key: TileKey, samples: Vec<i16>) -> Result<Entry, Glo3
     })
 }
 
+/// Reads the version 2 values of a tile written to `out`.
+fn read_values(out: &Path, key: TileKey) -> Result<Vec<u16>, Glo30Error> {
+    let bytes = fs::read(tile_path(out, key)).map_err(|e| err(format!("{key}: {e}")))?;
+    let t = Tile::decode_id(key.id(), &bytes).map_err(err)?;
+    if t.version() != VERSION {
+        return Err(err(format!(
+            "{key}: tile version {} is not {VERSION}",
+            t.version()
+        )));
+    }
+    Ok(t.values().into_iter().map(|v| v as u16).collect())
+}
+
 fn band_file(out: &Path, band: u32) -> PathBuf {
     out.join("bands").join(format!("{band}.entries"))
+}
+
+fn box_band_file(out: &Path, band: u32) -> PathBuf {
+    out.join("box-bands").join(format!("{band}.entries"))
 }
 
 /// Whether band `band` is done in `out`.
@@ -496,32 +619,95 @@ pub fn band_done(out: &Path, band: u32) -> bool {
     band_file(out, band).exists()
 }
 
+/// A box of latitudes and longitudes, degrees.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct LatLonBox {
+    /// Southern edge.
+    pub lat_min: f64,
+    /// Northern edge.
+    pub lat_max: f64,
+    /// Western edge.
+    pub lon_min: f64,
+    /// Eastern edge.
+    pub lon_max: f64,
+}
+
+impl LatLonBox {
+    /// Parses `LAT_MIN,LAT_MAX,LON_MIN,LON_MAX` (degrees).
+    pub fn parse(s: &str) -> Result<LatLonBox, String> {
+        let v: Vec<f64> = s
+            .split(',')
+            .map(|x| x.trim().parse::<f64>())
+            .collect::<Result<_, _>>()
+            .map_err(|_| format!("--box: {s}"))?;
+        let [lat_min, lat_max, lon_min, lon_max] = v[..] else {
+            return Err(format!("--box: {s} is not four numbers"));
+        };
+        if !(lat_min < lat_max && lon_min < lon_max) {
+            return Err(format!("--box: {s} is empty"));
+        }
+        Ok(LatLonBox {
+            lat_min,
+            lat_max,
+            lon_min,
+            lon_max,
+        })
+    }
+
+    /// Whether tile `(row, col)` of `level` touches the box.
+    pub fn touches(&self, level: u8, row: u32, col: u32) -> bool {
+        let deg = 0.25 * f64::from(1u32 << level);
+        let north = 90.0 - deg * f64::from(row);
+        let west = -180.0 + deg * f64::from(col);
+        north - deg <= self.lat_max
+            && north >= self.lat_min
+            && west <= self.lon_max
+            && west + deg >= self.lon_min
+    }
+}
+
 /// Cuts band `band` (0 northernmost, [`BANDS`] in all) into `out` from the
-/// raw GLO-30 tiles in `raw` (`{name}_DEM.tif` and `{name}_WBM.tif`, flat)
-/// and the GEBCO grid file `gebco`, on `threads` threads (module
-/// documentation). Returns what it wrote.
+/// raw GLO-30 tiles in `raw` (`{name}_DEM.tif` and `{name}_WBM.tif`, flat),
+/// the GEBCO grid `gebco`, and the water tiler's directory `water`
+/// ([`crate::water`]), on `threads` threads (module documentation).
+/// Returns what it wrote.
+///
+/// With `bbox` only the level 0 tiles touching the box are cut, all of
+/// them written (kept or not, so [`box_finish`] can build their parents),
+/// and the band is not marked done: `box-bands/{band}.entries` records
+/// them instead.
 pub fn cut_band(
     band: u32,
     raw: &Path,
-    gebco: &Path,
+    gebco: &mut dyn RowSource,
+    water: &Path,
     out: &Path,
     threads: usize,
+    bbox: Option<LatLonBox>,
 ) -> Result<Written, Glo30Error> {
     if band >= BANDS {
         return Err(err(format!("band {band}: there are {BANDS}")));
     }
+    let water = Water::open(water, band, bbox.is_some())?;
     let mut sources = Sources {
         tiles: BTreeMap::new(),
         missing: BTreeSet::new(),
     };
     let lats = band_latitudes(band);
-    let mut gebco_file = GridFile::open(gebco, Grid::GEBCO).map_err(err)?;
-    let gebco = Gebco::read(&mut gebco_file, band)?;
+    let gebco = Gebco::read(gebco, band)?;
 
     let mut written = Written::default();
     let n = GRID.tile_size();
     for block in 0..GRID.tile_cols(4) {
         let west = -180 + 4 * block as i32;
+        let key4 = TileKey {
+            level: 4,
+            row: band,
+            col: block,
+        };
+        if bbox.is_some_and(|b| !b.touches(4, band, block)) {
+            continue;
+        }
         // Only this block's raw tiles and the column east of it (the
         // bilinear reads one pixel past a tile's east edge) are in memory:
         // a whole band does not fit.
@@ -529,17 +715,12 @@ pub fn cut_band(
         let any = lats
             .iter()
             .any(|&lat| (west..west + 4).any(|lon| sources.get(lat, lon).is_some()));
-        let key4 = TileKey {
-            level: 4,
-            row: band,
-            col: block,
-        };
-        if !any {
+        if !any && bbox.is_none() {
             // Open ocean: no fine tiles; level 4 is GEBCO sample for sample.
             let mut s = Vec::with_capacity(GRID.tile_samples());
             for i in 0..n {
                 for j in 0..n {
-                    s.push(gebco.at(i64::from(band * n + i), i64::from(block * n + j)) as i16);
+                    s.push(level4_ocean(&gebco, &water, band * n + i, block * n + j));
                 }
             }
             written.add(key4, s, out)?;
@@ -548,28 +729,36 @@ pub fn cut_band(
         // Level 0: 16 x 16 tiles.
         let keys0: Vec<(u32, u32)> = (0..16)
             .flat_map(|i| (0..16).map(move |j| (band * 16 + i, block * 16 + j)))
+            .filter(|&(r, c)| bbox.is_none_or(|b| b.touches(0, r, c)))
             .collect();
         let tiles0 = parallel(&keys0, threads, |&(r, c)| {
-            level0_tile(&sources, &gebco, r, c)
+            let fine = water.level0(r, c)?;
+            Ok::<_, Glo30Error>(level0_tile(&sources, &gebco, &water, &fine, r, c))
         });
-        let mut level: Vec<(u32, u32, Vec<i16>, bool)> = keys0
-            .iter()
-            .zip(tiles0)
-            .map(|(&(r, c), (s, land))| (r, c, s, land))
-            .collect();
+        let mut level: Vec<(u32, u32, Vec<u16>, bool)> = Vec::with_capacity(keys0.len());
+        for (&(r, c), t) in keys0.iter().zip(tiles0) {
+            let (s, land) = t?;
+            level.push((r, c, s, land));
+        }
         for (r, c, s, land) in &level {
+            let key = TileKey {
+                level: 0,
+                row: *r,
+                col: *c,
+            };
             if *land {
                 written.level0.push((*r, *c));
-                written.add(
-                    TileKey {
-                        level: 0,
-                        row: *r,
-                        col: *c,
-                    },
-                    s.clone(),
-                    out,
-                )?;
+                written.add(key, s.clone(), out)?;
+            } else if bbox.is_some() {
+                written.widen(s);
+                write_tile(out, key, s.clone())?;
             }
+            if bbox.is_some() {
+                written.cut.push((*r, *c));
+            }
+        }
+        if bbox.is_some() {
+            continue;
         }
         // Levels 1 to 3, and level 4.
         for k in 1..=FINE_LEVELS {
@@ -601,10 +790,12 @@ pub fn cut_band(
                                 s.push(if kid.3 {
                                     mean[ii * n as usize + jj]
                                 } else {
-                                    gebco.at(
-                                        i64::from(r * n) + ii as i64,
-                                        i64::from(c * n) + jj as i64,
-                                    ) as i16
+                                    level4_ocean(
+                                        &gebco,
+                                        &water,
+                                        r * n + ii as u32,
+                                        c * n + jj as u32,
+                                    )
                                 });
                             }
                         }
@@ -629,9 +820,133 @@ pub fn cut_band(
             level = next;
         }
     }
-    let path = band_file(out, band);
+    let path = if bbox.is_some() {
+        box_band_file(out, band)
+    } else {
+        band_file(out, band)
+    };
     write_atomic(&path, written.encode().as_bytes()).map_err(err)?;
     Ok(written)
+}
+
+/// The file [`box_finish`] writes: the manifest entries of every tile a
+/// cut of a box kept.
+pub const BOX_ENTRIES_FILE: &str = "box.entries";
+
+/// After cutting a box band by band (`cut_band` with a box): builds levels
+/// 1 to 3 for every tile touching `bbox` whose four children were all
+/// cut, keeping those with a kept child, and writes [`BOX_ENTRIES_FILE`]:
+/// the entries of the kept level 0 tiles and of those levels. Levels 4 and
+/// up are not built.
+pub fn box_finish(out: &Path, bbox: LatLonBox) -> Result<Written, Glo30Error> {
+    let mut all = Written::default();
+    for band in 0..BANDS {
+        if let Ok(text) = fs::read_to_string(box_band_file(out, band)) {
+            all.merge(Written::decode(&text)?);
+        }
+    }
+    all.cut.retain(|&(r, c)| bbox.touches(0, r, c));
+    let kept0: BTreeSet<(u32, u32)> = all.level0.iter().copied().collect();
+    all.entries.retain(|e| {
+        let k = TileKey::from_id(e.id).expect("a tile id");
+        k.level == 0 && kept0.contains(&(k.row, k.col)) && bbox.touches(0, k.row, k.col)
+    });
+    let mut done: BTreeMap<(u32, u32), bool> = all
+        .cut
+        .iter()
+        .map(|&rc| (rc, kept0.contains(&rc)))
+        .collect();
+    for level in 1..FINE_LEVELS {
+        let parents: BTreeSet<(u32, u32)> = done.keys().map(|&(r, c)| (r / 2, c / 2)).collect();
+        let mut next = BTreeMap::new();
+        for (r, c) in parents {
+            let kids = [
+                (2 * r, 2 * c),
+                (2 * r, 2 * c + 1),
+                (2 * r + 1, 2 * c),
+                (2 * r + 1, 2 * c + 1),
+            ];
+            if !kids.iter().all(|k| done.contains_key(k)) || !bbox.touches(level, r, c) {
+                continue;
+            }
+            let land = kids.iter().any(|k| done[k]);
+            next.insert((r, c), land);
+            if !land {
+                continue;
+            }
+            let mut v = Vec::with_capacity(4);
+            for &(kr, kc) in &kids {
+                v.push(read_values(
+                    out,
+                    TileKey {
+                        level: level - 1,
+                        row: kr,
+                        col: kc,
+                    },
+                )?);
+            }
+            let s = coarsen([&v[0], &v[1], &v[2], &v[3]]);
+            all.add(
+                TileKey {
+                    level,
+                    row: r,
+                    col: c,
+                },
+                s,
+                out,
+            )?;
+        }
+        // A parent of children that were not kept is not on disk, so it
+        // cannot be read by the next level up: build it in memory.
+        for (&(r, c), &land) in &next {
+            if land {
+                continue;
+            }
+            let key = TileKey {
+                level,
+                row: r,
+                col: c,
+            };
+            let mut v = Vec::with_capacity(4);
+            for (kr, kc) in [
+                (2 * r, 2 * c),
+                (2 * r, 2 * c + 1),
+                (2 * r + 1, 2 * c),
+                (2 * r + 1, 2 * c + 1),
+            ] {
+                v.push(read_values(
+                    out,
+                    TileKey {
+                        level: level - 1,
+                        row: kr,
+                        col: kc,
+                    },
+                )?);
+            }
+            write_tile(out, key, coarsen([&v[0], &v[1], &v[2], &v[3]]))?;
+        }
+        done = next;
+    }
+    write_atomic(&out.join(BOX_ENTRIES_FILE), all.encode().as_bytes()).map_err(err)?;
+    Ok(all)
+}
+
+/// Writes to `new` the manifest `base` with the entries of
+/// [`BOX_ENTRIES_FILE`] in `out` replacing those of the same ids or added.
+/// Returns the new manifest's hash.
+pub fn merge_manifest(base: &Path, out: &Path, new: &Path) -> Result<[u8; DIGEST_LEN], Glo30Error> {
+    let bytes = fs::read(base).map_err(|e| err(format!("{}: {e}", base.display())))?;
+    let m = manifest::decode(&bytes).map_err(|e| err(format!("{}: {e}", base.display())))?;
+    let text = fs::read_to_string(out.join(BOX_ENTRIES_FILE))
+        .map_err(|e| err(format!("{}: {e}", out.join(BOX_ENTRIES_FILE).display())))?;
+    let mut by_id: BTreeMap<u64, Entry> = m.entries().iter().map(|e| (e.id, *e)).collect();
+    for e in Written::decode(&text)?.entries {
+        by_id.insert(e.id, e);
+    }
+    let merged = Manifest::new(by_id.into_values().collect()).map_err(err)?;
+    let mbytes = manifest::encode(&merged);
+    write_atomic(new, &mbytes).map_err(err)?;
+    Ok(manifest::manifest_hash(&mbytes))
 }
 
 /// Runs `f` over `items` on `threads` threads, results in item order.
@@ -675,22 +990,14 @@ pub fn finish(out: &Path) -> Result<Finished, Glo30Error> {
     for band in 0..BANDS {
         let text = fs::read_to_string(band_file(out, band))
             .map_err(|e| err(format!("band {band} is not done: {e}")))?;
-        let w = Written::decode(&text)?;
-        all.entries.extend(w.entries);
-        all.level0.extend(w.level0);
-        if let Some((lo, hi)) = w.range {
-            all.range = Some(match all.range {
-                None => (lo, hi),
-                Some((a, b)) => (a.min(lo), b.max(hi)),
-            });
-        }
+        all.merge(Written::decode(&text)?);
     }
     // Levels 5 and up, from the level below on disk. Only the rows of
     // source tiles one output row reads are held.
     let n = GRID.tile_size();
     for level in (FINE_LEVELS + 1)..=GRID.top_level() {
         let below = level - 1;
-        let mut cache: BTreeMap<(u32, u32), Vec<i16>> = BTreeMap::new();
+        let mut cache: BTreeMap<(u32, u32), Vec<u16>> = BTreeMap::new();
         for row in 0..GRID.tile_rows(level) {
             let src_rows: BTreeSet<u32> = (row * n..(row + 1) * n)
                 .flat_map(|r| {
@@ -711,10 +1018,7 @@ pub fn finish(out: &Path) -> Result<Finished, Glo30Error> {
                         row: sr,
                         col: sc,
                     };
-                    let bytes =
-                        fs::read(tile_path(out, key)).map_err(|e| err(format!("{key}: {e}")))?;
-                    let t = Tile::decode_id(key.id(), &bytes).map_err(err)?;
-                    cache.insert((sr, sc), t.samples().to_vec());
+                    cache.insert((sr, sc), read_values(out, key)?);
                 }
             }
             for col in 0..GRID.tile_cols(level) {
@@ -725,13 +1029,13 @@ pub fn finish(out: &Path) -> Result<Finished, Glo30Error> {
                     for j in 0..n {
                         let c = col * n + j;
                         let src_c = [GRID.finer_col(level, c, 0), GRID.finer_col(level, c, 1)];
-                        let mut v = [0i16; 4];
+                        let mut v = [0u16; 4];
                         for (k, value) in v.iter_mut().enumerate() {
                             let (sr, sc) = (src_r[k / 2], src_c[k % 2]);
                             let t = &cache[&(sr / n, sc / n)];
                             *value = t[((sr % n) * n + sc % n) as usize];
                         }
-                        s.push(mean4(v[0], v[1], v[2], v[3]));
+                        s.push(mean4_v2(v[0], v[1], v[2], v[3]));
                     }
                 }
                 all.add(TileKey { level, row, col }, s, out)?;
@@ -748,6 +1052,10 @@ pub fn finish(out: &Path) -> Result<Finished, Glo30Error> {
     write_atomic(&out.join(MANIFEST_FILE), &mbytes).map_err(err)?;
     let hash = manifest::manifest_hash(&mbytes);
     let (lo, hi) = all.range.unwrap_or((0, 0));
+    let (lo, hi) = (
+        meters(VERSION, i32::from(lo)),
+        meters(VERSION, i32::from(hi)),
+    );
     let summary = format!(
         "{{\n  \"grid\": {{ \"rows\": {}, \"cols\": {}, \"tileSize\": {} }},\n  \"tiles\": {tiles},\n  \"level0Tiles\": {},\n  \"tileBytes\": {bytes},\n  \"manifestBytes\": {},\n  \"manifestHash\": \"{}\",\n  \"elevationMinMeters\": {lo},\n  \"elevationMaxMeters\": {hi}\n}}\n",
         GRID.rows(),
@@ -785,8 +1093,8 @@ mod tests {
     #[test]
     fn coarsen_is_the_mean_of_four() {
         let n = GRID.tile_samples();
-        let a = vec![4i16; n];
-        let b = vec![8i16; n];
+        let a = vec![4u16; n];
+        let b = vec![8u16; n];
         let out = coarsen([&a, &b, &a, &b]);
         let w = GRID.tile_size() as usize;
         assert_eq!(out[0], 4);
