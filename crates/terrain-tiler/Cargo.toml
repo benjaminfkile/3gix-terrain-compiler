@@ -27,4 +27,8 @@ tiff = "0.11.3"
 # The water compiler's tiles: the geoid, the mean sea surface, and the fine
 # water tiles a GLO-30 band digs its beds under. Pinned by revision, the
 # head of its `grunt` branch when the dependency was added.
-water-tiles = { git = "https://github.com/benjaminfkile/3gix-water-compiler", rev = "99b1b6a2118d3bcfd52c5298b0689b1696524199" }
+water-tiles = { git = "https://github.com/benjaminfkile/3gix-water-compiler", rev = "cd7734a2a0c607f63066c8b43bacc1f7463256cf" }
+
+[dev-dependencies]
+# The ice test compiles a cell of the cut with the module.
+terrain-module = { path = "../terrain-module" }

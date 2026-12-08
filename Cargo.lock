@@ -722,6 +722,7 @@ dependencies = [
  "gx-core 0.1.0 (git+https://github.com/benjaminfkile/3gix-core?rev=930c9ad97a8bd2e720c100284174e5c8203a0fca)",
  "hdf5-metno",
  "ndarray",
+ "terrain-module",
  "terrain-tiles",
  "tiff",
  "ureq",
@@ -848,7 +849,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 [[package]]
 name = "water-tiles"
 version = "0.1.0"
-source = "git+https://github.com/benjaminfkile/3gix-water-compiler?rev=99b1b6a2118d3bcfd52c5298b0689b1696524199#99b1b6a2118d3bcfd52c5298b0689b1696524199"
+source = "git+https://github.com/benjaminfkile/3gix-water-compiler?rev=cd7734a2a0c607f63066c8b43bacc1f7463256cf#cd7734a2a0c607f63066c8b43bacc1f7463256cf"
 dependencies = [
  "gx-core 0.1.0 (git+https://github.com/benjaminfkile/3gix-core?rev=57e030f00d3aad406c17cd02c6ffbd11687af8ba)",
  "zstd",

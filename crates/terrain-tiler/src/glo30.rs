@@ -21,20 +21,30 @@
 //! the fine grid is this grid), a level 0 sample (15/16 arcsecond, cell
 //! centered as in [`terrain_tiles::grid`]) is
 //!
-//! - dry land (`W` class 0, and classes 4 to 6, streams and ice, for now):
-//!   the bilinear interpolation of the four GLO-30 pixels around it (across
-//!   tile edges where the neighbor tile is in the band; clamped to the
-//!   tile's edge pixels otherwise) plus `N`;
+//! - dry land (`W` class 0, class 4, streams, and class 5, land ice, of
+//!   thickness 0, not known): the bilinear interpolation of the four
+//!   GLO-30 pixels around it (across tile edges where the neighbor tile is
+//!   in the band; clamped to the tile's edge pixels otherwise) plus `N`;
 //! - lake or river (`W` class 2 or 3): `W`'s surface minus the depth, the
 //!   stored depth or [`UNKNOWN_DEPTH`] where it is 0 (unknown);
+//! - land ice of known thickness (`W` class 5, depth not 0): the rock,
+//!   `W`'s surface (the top of the ice) minus the thickness;
+//! - floating ice (`W` class 6): the sea floor as under open ocean (below),
+//!   but never higher than [`SEA_FLOOR_MARGIN`] below the underside of the
+//!   ice, `W`'s surface minus the thickness;
 //! - ocean (`W` class 1), and where GLO-30 gives no height: the bilinear
 //!   interpolation of the four GEBCO samples around it plus `N`, never
 //!   higher than [`SEA_FLOOR_MARGIN`] below the mean sea surface (coarse
 //!   kind 2, bilinear);
 //!
-//! rounded to half meters, half away from zero.
+//! rounded to half meters, half away from zero, except that a height
+//! bounded by ice (the rock, the cap under floating ice) is rounded down,
+//! in integer millimeters, to the half meter at or below it, so the rock
+//! is never above the top of the ice and the floor never less than 1 m
+//! below the underside.
 //!
-//! A level 0 tile exists when one of its samples is not ocean
+//! A level 0 tile exists when one of its samples is not ocean (floating ice
+//! counts as not ocean: its floor comes from the ice)
 //! ([`terrain_tiles::presence`]). Levels 1 to 3 are built from the one
 //! below by the mean of four of the stored values, over every sample
 //! (computed whether its tile is kept or not), and a tile is kept when one
@@ -43,6 +53,35 @@
 //! at the same place (level 4 has GEBCO's spacing exactly) plus `N`, capped
 //! as at sea. Levels 5 and up are built from level 4 by the mean of four
 //! ([`terrain_tiles::grid`]).
+//!
+//! # Coarse places
+//!
+//! A level 0 tile whose state in the water compiler's map is coarse (the
+//! inside of an ice sheet, where the water compiler stores nothing below
+//! level 4) is not cut: it is not written, not in the entries, and not in
+//! the presence map, as open ocean, so the module's stencil falls to a
+//! coarser level there. A level 4 sample in a coarse place is computed
+//! from the water compiler's level 4 sample `W4` there (the GEBCO sample
+//! and `N` and the sea surface at the level 4 sample center) in place of
+//! the mean of level 3: the rock `W4.surface - depth` under land ice of
+//! known thickness; under floating ice the GEBCO sample plus `N`, capped
+//! 1 m below the mean sea surface and 1 m below the underside; under ocean
+//! the capped GEBCO sample; a lake or river bed as at level 0; anything
+//! else (land ice of unknown thickness, dry land) the GEBCO sample plus
+//! `N`, never above the top of any ice. A level 1 to 3 tile whose children
+//! are all coarse is coarse and absent. One with some coarse children and
+//! some cut ones is built: a cut child's quarter is the mean of four as
+//! usual, a coarse child's quarter takes sample `(r, c)` of level `k` from
+//! the level 4 value above at `(r >> (4 - k), c >> (4 - k))` (the rule the
+//! water compiler's sampler and tiles use). It is kept when a cut child is
+//! kept.
+//!
+//! The level 4 water tiles exist only once the water directory is finished
+//! (the water tiler's `land-water-finish`), so a band with coarse places
+//! needs that; [`cut_band`] checks every level 4 water tile its coarse
+//! places need before any work and fails with a message that says so. A
+//! cut of a box (`--box`) skips coarse tiles and does not build levels 1
+//! to 4, so it needs no level 4 water tile.
 //!
 //! # Resuming and determinism
 //!
@@ -70,6 +109,7 @@ use water_tiles::fine::{class, Stored, DEPTH_STEP, SURFACE_STEP};
 use crate::cut::{tile_path, write_atomic, MANIFEST_FILE, SUMMARY_FILE};
 use crate::source::RowSource;
 use crate::water::{Level0, Water};
+use water_tiles::state::TileState;
 
 /// The grid this module cuts.
 pub const GRID: Grid = Grid::GLO30;
@@ -392,9 +432,30 @@ fn level4_ocean(gebco: &Gebco, water: &Water, r: u32, c: u32) -> u16 {
     v2_value(bed.min(water.sea(lat, lon) - SEA_FLOOR_MARGIN))
 }
 
-/// The height above the ellipsoid of one level 0 sample at `lat`, `lon`
-/// (degrees) whose water sample is `w` (module documentation, values),
-/// and whether it is not ocean.
+/// The largest version 2 value whose height is at or below `mm`
+/// millimeters above the ellipsoid, in integer arithmetic: the rounding of
+/// a height bounded by ice (the rock under its top, the floor under its
+/// underside), which never rises above the bound.
+fn v2_at_or_below_mm(mm: i64) -> u16 {
+    (mm + 12_000_000)
+        .div_euclid(500)
+        .clamp(0, i64::from(u16::MAX)) as u16
+}
+
+/// The ice in water sample `w`: its top and its underside above the
+/// ellipsoid, millimeters (the underside is the top where the thickness
+/// is not known).
+fn ice_mm(w: Stored) -> (i64, i64) {
+    let top = i64::from(w.surface);
+    (top, top - i64::from(w.depth) * 100)
+}
+
+/// [`SEA_FLOOR_MARGIN`] in millimeters.
+const MARGIN_MM: i64 = 1000;
+
+/// The version 2 height of one level 0 sample at `lat`, `lon` (degrees)
+/// whose water sample is `w` (module documentation, values), and whether
+/// it is not ocean.
 fn level0_value(
     sources: &Sources,
     gebco: &Gebco,
@@ -402,22 +463,61 @@ fn level0_value(
     w: Stored,
     lat: f64,
     lon: f64,
-) -> (f64, bool) {
+) -> (u16, bool) {
+    let dry = || match sources.height(lat, lon) {
+        Some(h) => (v2_value(h + water.geoid(lat, lon)), true),
+        None => (v2_value(ocean_bed(gebco, water, lat, lon)), false),
+    };
     match w.class {
-        class::OCEAN => (ocean_bed(gebco, water, lat, lon), false),
+        class::OCEAN => (v2_value(ocean_bed(gebco, water, lat, lon)), false),
         class::LAKE | class::RIVER => {
             let d = if w.depth == 0 {
                 UNKNOWN_DEPTH
             } else {
                 f64::from(w.depth) * DEPTH_STEP
             };
-            (f64::from(w.surface) * SURFACE_STEP - d, true)
+            (v2_value(f64::from(w.surface) * SURFACE_STEP - d), true)
         }
-        // Dry land; streams and ice are dry land for now.
-        _ => match sources.height(lat, lon) {
-            Some(h) => (h + water.geoid(lat, lon), true),
-            None => (ocean_bed(gebco, water, lat, lon), false),
-        },
+        // Land ice of known thickness: the rock under it.
+        class::LAND_ICE if w.depth != 0 => (v2_at_or_below_mm(ice_mm(w).1), true),
+        // Floating ice: the sea floor, at least 1 m below the underside.
+        class::FLOATING_ICE => {
+            let bed = v2_value(ocean_bed(gebco, water, lat, lon));
+            (bed.min(v2_at_or_below_mm(ice_mm(w).1 - MARGIN_MM)), true)
+        }
+        // Dry land; streams and land ice of unknown thickness are dry land.
+        _ => dry(),
+    }
+}
+
+/// The level 4 sample `(r, c)` in a coarse place, from the water
+/// compiler's level 4 sample `w` there (module documentation, coarse
+/// places): the rock under land ice of known thickness; under floating
+/// ice the GEBCO sample plus the geoid, capped below the mean sea surface
+/// and below the underside; under ocean that capped GEBCO sample alone; a
+/// lake or river bed as at level 0; anything else (land ice of unknown
+/// thickness, dry land, streams) the GEBCO sample plus the geoid, never
+/// above the top of any ice there.
+fn level4_coarse(gebco: &Gebco, water: &Water, w: Stored, r: u32, c: u32) -> u16 {
+    let lat = 90.0 - (f64::from(r) + 0.5) / GEBCO_PER_DEGREE;
+    let lon = -180.0 + (f64::from(c) + 0.5) / GEBCO_PER_DEGREE;
+    let land = gebco.at(i64::from(r), i64::from(c)) + water.geoid(lat, lon);
+    match w.class {
+        class::OCEAN => level4_ocean(gebco, water, r, c),
+        class::LAKE | class::RIVER => {
+            let d = if w.depth == 0 {
+                UNKNOWN_DEPTH
+            } else {
+                f64::from(w.depth) * DEPTH_STEP
+            };
+            v2_value(f64::from(w.surface) * SURFACE_STEP - d)
+        }
+        class::LAND_ICE if w.depth != 0 => v2_at_or_below_mm(ice_mm(w).1),
+        class::FLOATING_ICE => {
+            level4_ocean(gebco, water, r, c).min(v2_at_or_below_mm(ice_mm(w).1 - MARGIN_MM))
+        }
+        class::LAND_ICE => v2_value(land).min(v2_at_or_below_mm(ice_mm(w).0)),
+        _ => v2_value(land),
     }
 }
 
@@ -441,17 +541,58 @@ fn level0_tile(
             let w = match fine {
                 Level0::Uniform(s) => *s,
                 Level0::Tile(t) => t.get((i * n + j) as usize),
-                Level0::Unknown => match sources.mask(lat, lon) {
+                Level0::Unknown | Level0::Coarse => match sources.mask(lat, lon) {
                     None | Some(1) => Stored::OCEAN,
                     Some(_) => Stored::default(),
                 },
             };
             let (v, l) = level0_value(sources, gebco, water, w, lat, lon);
             land |= l;
-            samples.push(v2_value(v));
+            samples.push(v);
         }
     }
     (samples, land)
+}
+
+/// The terrain level 4 samples of the coarse places under level 4 tile
+/// `(band, block)`, by sample index in that tile (0 elsewhere, never
+/// read), from the water compiler's level 4 tile there; `None` when the
+/// block has no coarse place.
+fn coarse_level4(
+    gebco: &Gebco,
+    water: &Water,
+    coarse: &BTreeSet<(u32, u32)>,
+    band: u32,
+    block: u32,
+) -> Result<Option<Vec<u16>>, Glo30Error> {
+    if coarse.is_empty() {
+        return Ok(None);
+    }
+    let n = GRID.tile_size();
+    let per = 1u32 << FINE_LEVELS;
+    let m = n / per;
+    let w4 = water.level4(band, block)?;
+    let mut s = vec![0u16; GRID.tile_samples()];
+    for &(r0, c0) in coarse {
+        let (i, j) = (r0 - band * per, c0 - block * per);
+        for a in i * m..(i + 1) * m {
+            for b in j * m..(j + 1) * m {
+                let k = (a * n + b) as usize;
+                s[k] = level4_coarse(gebco, water, w4.get(k), band * n + a, block * n + b);
+            }
+        }
+    }
+    Ok(Some(s))
+}
+
+/// Sample `(r, c)` (lattice) of a level `level` tile in a coarse place:
+/// the terrain level 4 sample `(r >> (4 - level), c >> (4 - level))`, the
+/// rule the water compiler's sampler uses there.
+fn coarse_at(coarse4: &[u16], band: u32, block: u32, level: u8, r: u32, c: u32) -> u16 {
+    let n = GRID.tile_size();
+    let d = FINE_LEVELS - level;
+    let (a, b) = ((r >> d) - band * n, (c >> d) - block * n);
+    coarse4[(a * n + b) as usize]
 }
 
 /// Level `level` tile `(row, col)` from its four children of `level - 1`,
@@ -695,6 +836,23 @@ pub fn cut_band(
     };
     let lats = band_latitudes(band);
     let gebco = Gebco::read(gebco, band)?;
+    if bbox.is_none() {
+        // A coarse place reads the water compiler's level 4 tile, written
+        // only by its land-water-finish: fail before any work without it.
+        for block in 0..GRID.tile_cols(4) {
+            let coarse = (0..16).any(|i| {
+                (0..16).any(|j| {
+                    matches!(
+                        water.state(band * 16 + i, block * 16 + j),
+                        Ok(Some(TileState::Coarse))
+                    )
+                })
+            });
+            if coarse {
+                water.level4(band, block)?;
+            }
+        }
+    }
 
     let mut written = Written::default();
     let n = GRID.tile_size();
@@ -715,7 +873,22 @@ pub fn cut_band(
         let any = lats
             .iter()
             .any(|&lat| (west..west + 4).any(|lon| sources.get(lat, lon).is_some()));
-        if !any && bbox.is_none() {
+        // The block's level 0 tiles and their water states.
+        let all0: Vec<(u32, u32)> = (0..16)
+            .flat_map(|i| (0..16).map(move |j| (band * 16 + i, block * 16 + j)))
+            .collect();
+        let mut coarse = BTreeSet::new();
+        let mut wet = false;
+        for &(r, c) in &all0 {
+            match water.state(r, c)? {
+                Some(TileState::Coarse) => {
+                    coarse.insert((r, c));
+                }
+                Some(TileState::Stored) => wet = true,
+                _ => {}
+            }
+        }
+        if !any && !wet && coarse.is_empty() && bbox.is_none() {
             // Open ocean: no fine tiles; level 4 is GEBCO sample for sample.
             let mut s = Vec::with_capacity(GRID.tile_samples());
             for i in 0..n {
@@ -726,21 +899,29 @@ pub fn cut_band(
             written.add(key4, s, out)?;
             continue;
         }
-        // Level 0: 16 x 16 tiles.
-        let keys0: Vec<(u32, u32)> = (0..16)
-            .flat_map(|i| (0..16).map(move |j| (band * 16 + i, block * 16 + j)))
+        // Level 0: 16 x 16 tiles; a coarse one is not cut.
+        let keys0: Vec<(u32, u32)> = all0
+            .iter()
+            .copied()
             .filter(|&(r, c)| bbox.is_none_or(|b| b.touches(0, r, c)))
             .collect();
         let tiles0 = parallel(&keys0, threads, |&(r, c)| {
             let fine = water.level0(r, c)?;
-            Ok::<_, Glo30Error>(level0_tile(&sources, &gebco, &water, &fine, r, c))
+            if let Level0::Coarse = fine {
+                return Ok::<_, Glo30Error>(None);
+            }
+            Ok(Some(level0_tile(&sources, &gebco, &water, &fine, r, c)))
         });
-        let mut level: Vec<(u32, u32, Vec<u16>, bool)> = Vec::with_capacity(keys0.len());
+        // (row, col, samples or None in a coarse place, kept).
+        let mut level: Vec<(u32, u32, Option<Vec<u16>>, bool)> = Vec::with_capacity(keys0.len());
         for (&(r, c), t) in keys0.iter().zip(tiles0) {
-            let (s, land) = t?;
-            level.push((r, c, s, land));
+            match t? {
+                Some((s, land)) => level.push((r, c, Some(s), land)),
+                None => level.push((r, c, None, false)),
+            }
         }
         for (r, c, s, land) in &level {
+            let Some(s) = s else { continue };
             let key = TileKey {
                 level: 0,
                 row: *r,
@@ -760,7 +941,11 @@ pub fn cut_band(
         if bbox.is_some() {
             continue;
         }
+        let coarse4 = coarse_level4(&gebco, &water, &coarse, band, block)?;
         // Levels 1 to 3, and level 4.
+        let half = (n / 2) as usize;
+        // Level 4 samples per level 0 tile edge.
+        let m4 = n >> FINE_LEVELS;
         for k in 1..=FINE_LEVELS {
             let side = 16 >> k;
             let (r0, c0) = (band * side, block * side);
@@ -776,36 +961,44 @@ pub fn cut_band(
                     };
                     let kids = [child(0, 0), child(0, 1), child(1, 0), child(1, 1)];
                     let land = kids.iter().any(|t| t.3);
-                    let samples = if k < FINE_LEVELS {
-                        coarsen([&kids[0].2, &kids[1].2, &kids[2].2, &kids[3].2])
-                    } else {
-                        // Level 4: the mean of four only under a kept level
-                        // 3 tile, GEBCO elsewhere.
-                        let mean = coarsen([&kids[0].2, &kids[1].2, &kids[2].2, &kids[3].2]);
-                        let half = (n / 2) as usize;
-                        let mut s = Vec::with_capacity(GRID.tile_samples());
-                        for ii in 0..n as usize {
-                            for jj in 0..n as usize {
-                                let kid = kids[(ii / half) * 2 + jj / half];
-                                s.push(if kid.3 {
-                                    mean[ii * n as usize + jj]
-                                } else {
-                                    level4_ocean(
-                                        &gebco,
-                                        &water,
-                                        r * n + ii as u32,
-                                        c * n + jj as u32,
-                                    )
-                                });
-                            }
+                    if k < FINE_LEVELS && kids.iter().all(|t| t.2.is_none()) {
+                        // Four coarse children: a coarse tile.
+                        next.push((r, c, None, false));
+                        continue;
+                    }
+                    // Each quarter: the mean of four of a cut child, or
+                    // the level 4 values of a coarse place.
+                    let mut out_s = Vec::with_capacity(GRID.tile_samples());
+                    for ii in 0..n as usize {
+                        for jj in 0..n as usize {
+                            let kid = kids[(ii / half) * 2 + jj / half];
+                            let (lr, lc) = (r * n + ii as u32, c * n + jj as u32);
+                            let in_coarse = kid.2.is_none()
+                                || (k == FINE_LEVELS && coarse.contains(&(lr / m4, lc / m4)));
+                            let v = if in_coarse {
+                                let c4 = coarse4.as_deref().expect("coarse places");
+                                coarse_at(c4, band, block, k, lr, lc)
+                            } else if k == FINE_LEVELS && !kid.3 {
+                                // Level 4 under a level 3 tile not kept.
+                                level4_ocean(&gebco, &water, lr, lc)
+                            } else {
+                                let cs = kid.2.as_ref().expect("a cut child");
+                                let (ci, cj) = (2 * (ii % half), 2 * (jj % half));
+                                mean4_v2(
+                                    cs[ci * n as usize + cj],
+                                    cs[ci * n as usize + cj + 1],
+                                    cs[(ci + 1) * n as usize + cj],
+                                    cs[(ci + 1) * n as usize + cj + 1],
+                                )
+                            };
+                            out_s.push(v);
                         }
-                        s
-                    };
-                    next.push((r, c, samples, land));
+                    }
+                    next.push((r, c, Some(out_s), land));
                 }
             }
             for (r, c, s, land) in &next {
-                if k == FINE_LEVELS || *land {
+                if let (Some(s), true) = (s, k == FINE_LEVELS || *land) {
                     written.add(
                         TileKey {
                             level: k,

@@ -15,6 +15,13 @@
 # <work dir>/band-N, the layout the water compiler's scripts/land-water.sh
 # uses, so one download serves both.
 #
+# Order of work: a band with a coarse place in the water directory (the
+# inside of an ice sheet) reads the water tiler's level 4 fine tiles, which
+# only its land-water-finish writes. So with ice, cut the whole water
+# directory first (every land-water band, then land-water-finish), then run
+# this script. glo30-band checks this before any work and fails with a
+# message naming the missing level 4 water tile.
+#
 # <work dir> holds tileList.txt and one band of raw tiles at a time. Rerun to
 # resume: done bands are skipped, a band in progress downloads only what is
 # missing. Needs curl and the release build of terrain-tiler
