@@ -32,7 +32,7 @@ const GEOID_M: f64 = 47.0;
 const SEA_M: f64 = 45.0;
 /// The lake's surface above the ellipsoid, meters, and its known depth.
 const LAKE_TOP: f64 = 520.0;
-const LAKE_DEPTH: u16 = 40; // 2 m
+const LAKE_DEPTH: u16 = 20; // 2 m in steps of 0.1 m
 /// GEBCO: +10 m north of this data row, -100 m from it on.
 const GEBCO_SPLIT: u32 = 10890;
 /// The level 0 tile with water: rows 180 and 181, columns 748 and 749 are

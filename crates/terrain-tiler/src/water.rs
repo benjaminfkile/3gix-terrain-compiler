@@ -9,6 +9,12 @@
 //!   `tiles/sea-surface/{level}/{row}/{col}.3gwc`, read on their base levels
 //!   (bilinear, [`water_tiles::bilinear`]);
 //! - `tiles/fine/0/{row}/{col}.3gwf`, the stored level 0 fine tiles;
+//! - `tiles/fine/4/{row}/{col}.3gwf`, the level 4 fine tiles, read only
+//!   where the band has a coarse place (a level 0 tile in the coarse state,
+//!   the inside of an ice sheet: nothing is stored below level 4 there).
+//!   They exist only after the water tiler's `land-water-finish`, so a band
+//!   with coarse places needs the water directory finished
+//!   ([`Water::level4`] fails with that message);
 //! - the state of every level 0 fine tile of the band: the state map
 //!   `tiles/fine/state.3gwm` when the water directory is finished, else the
 //!   band's `fine-bands/{band}.entries` (lines `state ROW COL CODE`), which
@@ -127,6 +133,9 @@ pub enum Level0 {
     /// A cut of a box without states: not on disk, so uniform, of a kind
     /// the caller decides from the raw mask.
     Unknown,
+    /// The coarse state: not stored, what is there is what the level 4
+    /// fine tile says.
+    Coarse,
 }
 
 /// The water directory, opened for one band.
@@ -195,9 +204,10 @@ impl Water {
         self.sea.at(lat, lon)
     }
 
-    /// The level 0 fine tile `(row, col)`.
-    pub fn level0(&self, row: u32, col: u32) -> Result<Level0, Glo30Error> {
-        let state = if let Some(map) = &self.map {
+    /// The state of level 0 fine tile `(row, col)`, or `None` in a cut of
+    /// a box whose states are not written.
+    pub fn state(&self, row: u32, col: u32) -> Result<Option<TileState>, Glo30Error> {
+        Ok(if let Some(map) = &self.map {
             Some(map.state(0, row, col))
         } else if let Some(states) = &self.states {
             Some(*states.get(&(row, col)).ok_or_else(|| {
@@ -207,17 +217,46 @@ impl Water {
             })?)
         } else {
             None
-        };
+        })
+    }
+
+    /// The level 0 fine tile `(row, col)`.
+    pub fn level0(&self, row: u32, col: u32) -> Result<Level0, Glo30Error> {
+        let state = self.state(row, col)?;
         let key = FineKey { level: 0, row, col };
         let path = fine_path(&self.dir, key);
         match state {
             Some(TileState::Dry) => Ok(Level0::Uniform(Stored::default())),
             Some(TileState::Ocean) => Ok(Level0::Uniform(Stored::OCEAN)),
+            Some(TileState::Coarse) => Ok(Level0::Coarse),
             Some(TileState::Stored) => read_fine(&path, key).map(|t| Level0::Tile(Box::new(t))),
             None if path.exists() => read_fine(&path, key).map(|t| Level0::Tile(Box::new(t))),
             None => Ok(Level0::Unknown),
         }
     }
+}
+
+impl Water {
+    /// The level 4 fine tile `(row, col)`, read where the band has a coarse
+    /// place. It exists only once the water directory is finished
+    /// (`land-water-finish`); a missing one is an error that says so.
+    pub fn level4(&self, row: u32, col: u32) -> Result<FineTile, Glo30Error> {
+        level4(&self.dir, row, col)
+    }
+}
+
+/// The level 4 fine tile `(row, col)` of the water directory `dir`
+/// ([`Water::level4`]).
+pub fn level4(dir: &Path, row: u32, col: u32) -> Result<FineTile, Glo30Error> {
+    let key = FineKey { level: 4, row, col };
+    let path = fine_path(dir, key);
+    if !path.exists() {
+        return Err(err(format!(
+            "{}: missing level 4 water tile {row} {col}, needed for the coarse places (ice sheet inside) under it: finish the water directory (water-tiler land-water-finish) before cutting this band",
+            path.display()
+        )));
+    }
+    read_fine(&path, key)
 }
 
 fn read_fine(path: &Path, key: FineKey) -> Result<FineTile, Glo30Error> {
@@ -275,9 +314,10 @@ mod tests {
 
     #[test]
     fn parses_band_states() {
-        let s = parse_states("state 4 7 2\nstate 4 8 1\ntile 1 ab 3\n").unwrap();
+        let s = parse_states("state 4 7 2\nstate 4 8 1\nstate 4 9 3\ntile 1 ab 3\n").unwrap();
         assert_eq!(s[&(4, 7)], TileState::Stored);
         assert_eq!(s[&(4, 8)], TileState::Ocean);
-        assert!(parse_states("state 1 2 3\n").is_err());
+        assert_eq!(s[&(4, 9)], TileState::Coarse);
+        assert!(parse_states("state 1 2 4\n").is_err());
     }
 }
